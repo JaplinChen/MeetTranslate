@@ -13,7 +13,9 @@ concurrency:
 jobs:
   server:
     name: server
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest became 26.04 (2026-12), whose libportaudio2 19.7 has a PulseAudio host
+    # API that fails Pa_Initialize on a runner with no sound server, so `import sounddevice` died.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
