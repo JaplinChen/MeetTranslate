@@ -196,3 +196,71 @@ class Translator:
         # all three asks with "Expecting ',' delimiter" and none reproduced afterwards, so what the
         # model actually wrote is the only evidence a tolerant parse could be built from.
         raise ValueError(f"{last} — last reply: {raw[:800]!r}") from last
+
+
+# Lines per paged request. The 2026-12 A/B ran 15-line pages: long enough to read as a conversation,
+# short enough that a 31b reply stays inside num_predict=4000.
+PAGE_LINES = 15
+
+
+def _page_targets(lang: str, languages: list[str]) -> list[str]:
+    return [c for c in languages if c != lang]
+
+
+def page_prompt(page: list[dict], tail: list[dict], summary: str, terms: list[Term],
+                languages: list[str]) -> str:
+    """One request for a page of rows ({speaker, lang, source}); ids are 1-based page positions."""
+    text = " ".join(r["source"] for r in page)
+    parts = ["You translate a meeting transcript produced by speech recognition. It may contain "
+             "recognition errors, missing punctuation and words from other languages mixed in."]
+    if summary:
+        parts += ["", "Meeting summary, background only — do not translate it:", summary]
+    if glossary := _term_lines(relevant_terms(text, terms), languages):
+        parts += ["", "Glossary (binding):", *glossary]
+    if tail:
+        parts += ["", "Earlier lines, for context only — do not translate these:"]
+        parts += [f"  [{r['speaker'] or '?'}] {r['source']}" for r in tail]
+    parts += ["", "Lines to translate, as [id] speaker (language): text"]
+    parts += [f"[{i}] {r['speaker'] or '?'} ({r['lang']}): {r['source']}" for i, r in enumerate(page, 1)]
+    example = {str(i): {t: "translation" for t in _page_targets(r["lang"], languages)}
+               for i, r in enumerate(page[:2], 1)}
+    names = [f"{language_name(c)} ({c})" for c in languages]
+    listed = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    parts += ["", f"Translate every line into each of {listed} "
+              "except the line's own language. Read the lines as one conversation: keep names, "
+              "terms and pronouns consistent across lines.",
+              "Reply with JSON only, no code fence, one key per id, every id exactly once, e.g.:",
+              json.dumps(example, ensure_ascii=False),
+              "Keep translations natural and spoken, not literal. Preserve the speaker's register."]
+    if "zh" in languages:
+        parts.append("Chinese output must be Traditional Chinese with Taiwanese vocabulary, never Simplified.")
+    return "\n".join(parts)
+
+
+def parse_page(raw: str, page: list[dict], languages: list[str]) -> dict[int, dict[str, str]]:
+    """{1-based id: {lang: text}} for the lines that came back complete; others are left out."""
+    match = _JSON.search(raw)
+    if not match:
+        return {}
+    # aya closes a long page with a trailing comma ("},\n}") — seen on the first real reply.
+    body = re.sub(r",\s*([}\]])", r"\1", match.group(0))
+    body += "}" * max(0, body.count("{") - body.count("}"))
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        return {}
+    if isinstance(data.get("translations"), dict):
+        data = data["translations"]
+    out = {}
+    for key, val in data.items():
+        m = re.search(r"\d+", str(key))
+        if not m or not isinstance(val, dict):
+            continue
+        i = int(m.group(0))
+        if not 1 <= i <= len(page):
+            continue
+        want = _page_targets(page[i - 1]["lang"], languages)
+        got = {k: str(v).strip() for k, v in val.items() if k in want and str(v).strip()}
+        if set(got) == set(want):
+            out[i] = got
+    return out

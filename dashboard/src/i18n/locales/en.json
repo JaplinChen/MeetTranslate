@@ -94,6 +94,7 @@
     "stageSegment": "Merging segments and punctuating",
     "stageRefine": "Refining",
     "stageSummarize": "Generating summary",
+    "stageTranslate": "Retranslating Vietnamese lines",
     "refineProgress": "{{done}} / {{total}} lines · {{pct}}%",
     "linePending": "pending",
     "lowConfidence": "Low recognition confidence — worth proofreading",

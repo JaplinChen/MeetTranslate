@@ -59,59 +59,6 @@ def targets_of(lang: str) -> list[str]:
     return [c for c in LANGS if c != lang]
 
 
-def page_prompt(page, tail, summary: str, terms: list[Term]) -> str:
-    text = " ".join(r["source"] for r in page)
-    parts = ["You translate a meeting transcript produced by speech recognition. It may contain "
-             "recognition errors, missing punctuation and words from other languages mixed in."]
-    if summary:
-        parts += ["", "Meeting summary, background only — do not translate it:", summary]
-    if glossary := translate._term_lines(translate.relevant_terms(text, terms), LANGS):
-        parts += ["", "Glossary (binding):", *glossary]
-    if tail:
-        parts += ["", "Earlier lines, for context only — do not translate these:"]
-        parts += [f"  [{r['speaker'] or '?'}] {r['source']}" for r in tail]
-    parts += ["", "Lines to translate, as [id] speaker (language): text"]
-    parts += [f"[{i}] {r['speaker'] or '?'} ({r['lang']}): {r['source']}" for i, r in enumerate(page, 1)]
-    example = {str(i): {t: "translation" for t in targets_of(r["lang"])} for i, r in enumerate(page[:2], 1)}
-    parts += ["", "Translate every line into each of Chinese (zh), Vietnamese (vi) and English (en) "
-              "except the line's own language. Read the lines as one conversation: keep names, "
-              "terms and pronouns consistent across lines.",
-              "Reply with JSON only, no code fence, one key per id, every id exactly once, e.g.:",
-              json.dumps(example, ensure_ascii=False),
-              "Keep translations natural and spoken, not literal. Preserve the speaker's register.",
-              "Chinese output must be Traditional Chinese with Taiwanese vocabulary, never Simplified."]
-    return "\n".join(parts)
-
-
-def parse_page(raw: str, page) -> dict[int, dict[str, str]]:
-    """{1-based id: {lang: text}} for the lines that came back complete; others are left out."""
-    match = _JSON.search(raw)
-    if not match:
-        return {}
-    # aya closes a long page with a trailing comma ("},\n}") — seen on the first real reply.
-    body = re.sub(r",\s*([}\]])", r"\1", match.group(0))
-    body += "}" * max(0, body.count("{") - body.count("}"))
-    try:
-        data = json.loads(body)
-    except json.JSONDecodeError:
-        return {}
-    if isinstance(data.get("translations"), dict):
-        data = data["translations"]
-    out = {}
-    for key, val in data.items():
-        m = re.search(r"\d+", str(key))
-        if not m or not isinstance(val, dict):
-            continue
-        i = int(m.group(0))
-        if not 1 <= i <= len(page):
-            continue
-        want = targets_of(page[i - 1]["lang"])
-        got = {k: str(v).strip() for k, v in val.items() if k in want and str(v).strip()}
-        if set(got) == set(want):
-            out[i] = got
-    return out
-
-
 def run_lines(rows, chat, terms, stats, only=None):
     tr = translate.Translator(chat)
     out = []
@@ -132,11 +79,11 @@ def run_pages(rows, chat, terms, summary, page_size, stats):
     out: list[dict] = [{} for _ in rows]
     for start in range(0, len(rows), page_size):
         page = rows[start:start + page_size]
-        prompt = page_prompt(page, rows[max(0, start - config.CONTEXT_LINES):start], summary, terms)
+        prompt = translate.page_prompt(page, rows[max(0, start - config.CONTEXT_LINES):start], summary, terms, LANGS)
         got: dict[int, dict] = {}
         for attempt in range(3):
             try:  # a dropped connection is one failed attempt, not the end of the run
-                got.update({k: v for k, v in parse_page(chat(prompt), page).items() if k not in got})
+                got.update({k: v for k, v in translate.parse_page(chat(prompt), page, LANGS).items() if k not in got})
             except OSError:
                 pass
             if len(got) == len(page):
@@ -229,11 +176,11 @@ def bge(texts: list[str]) -> list[list[float]]:
 def selfcheck() -> None:
     page = [{"lang": "zh"}, {"lang": "vi"}]
     raw = 'sure ```{"1": {"vi": "a", "en": "b"}, "[2]": {"zh": "c", "en": "d"}``` '
-    assert parse_page(raw, page) == {1: {"vi": "a", "en": "b"}, 2: {"zh": "c", "en": "d"}}
-    assert parse_page('{"1": {"vi": "a"}, "2": {"zh": "c", "en": "d"}', page) == {2: {"zh": "c", "en": "d"}}
-    assert parse_page('{"translations": {"1": {"vi": "a", "en": "b"}}}', page) == {1: {"vi": "a", "en": "b"}}
-    assert parse_page('{"1": {"vi": "a", "en": "b"},\n}', page) == {1: {"vi": "a", "en": "b"}}
-    assert parse_page("no json", page) == {}
+    assert translate.parse_page(raw, page, LANGS) == {1: {"vi": "a", "en": "b"}, 2: {"zh": "c", "en": "d"}}
+    assert translate.parse_page('{"1": {"vi": "a"}, "2": {"zh": "c", "en": "d"}', page, LANGS) == {2: {"zh": "c", "en": "d"}}
+    assert translate.parse_page('{"translations": {"1": {"vi": "a", "en": "b"}}}', page, LANGS) == {1: {"vi": "a", "en": "b"}}
+    assert translate.parse_page('{"1": {"vi": "a", "en": "b"},\n}', page, LANGS) == {1: {"vi": "a", "en": "b"}}
+    assert translate.parse_page("no json", page, LANGS) == {}
     assert abs(sign_p(10, 0) - 2 / 1024) < 1e-12 and sign_p(5, 5) == 1.0
     assert leakage([{"zh": "我們"}, {"zh": "我们"}]) == 1
     print("selfcheck ok")
@@ -252,8 +199,7 @@ def main() -> None:
     args = ap.parse_args()
     if args.selfcheck:
         return selfcheck()
-    if not args.out:
-        ap.error("OUT_DIR is required")
+    if not args.out: ap.error("OUT_DIR is required")
     args.out.mkdir(parents=True, exist_ok=True)
     arms_path = args.out / "arms.json"
 
@@ -261,6 +207,7 @@ def main() -> None:
     data = json.loads(arms_path.read_text("utf-8")) if arms_path.exists() else {}
     line_chat = ollama_chat(args.model, timeout=translate.LIVE_TIMEOUT)
     page_chat = ollama_chat(args.model, timeout=600, num_predict=4000)
+    page_chat("Reply OK.")  # a 31b model takes ~2 min to load, past the 30 s per-line timeout
     for s in (s for s in args.sessions if str(s) not in data):
         rows, summary, terms = load(args.db, s, args.window)
         entry = {"rows": rows, "stats": {}, "secs": {}}

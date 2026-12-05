@@ -25,7 +25,8 @@ import threading
 import time
 from typing import Callable
 
-from . import config, diarize, jobs, llm, refine, retranslate, segment, summarize, translate
+from . import (config, diarize, jobs, llm, paged_translate, refine, retranslate, segment,
+               summarize, translate)
 from .store import Store
 
 log = logging.getLogger("polyminutes.postmeeting")
@@ -322,6 +323,14 @@ def followup(store: Store, languages: list[str], llm_cfg: llm.LlmConfig, api_key
         if cancel.is_set():
             raise jobs.Cancelled()
         _summarize_stage(store, session_id, languages, llm_cfg, api_key, cancel)
+
+        set_stage("translate")
+        if cancel.is_set():
+            raise jobs.Cancelled()
+        paged = chat_for(llm_cfg, api_key, max_tokens=4000, model=llm_cfg.summary_model,
+                         num_predict=4000, timeout=600)
+        paged_translate.translate_stage(store, session_id, languages,
+                                        _cancellable(paged, cancel) if paged else None)
 
         if cancel.is_set():
             raise jobs.Cancelled()

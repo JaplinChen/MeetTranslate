@@ -1122,3 +1122,78 @@ def test_lines_segment_or_refine_rewrote_are_translated_again(tmp: Path) -> None
     finally:
         postmeeting.chat_for = saved
         st.close()
+
+
+def _paged_run(tmp: Path, name: str, reply, summary: bool = True) -> tuple:
+    """Run the paged translate stage over one zh and one vi line with `reply(prompt)` as the model."""
+    import json
+
+    from . import paged_translate
+
+    st = store_mod.Store(tmp / f"{name}.db")
+    sid = st.start_session("2026-01-01T09:00:00", f"{name}.wav")
+    zh = st.add_line(sid, 0.0, "S1", "zh", "你好", {"vi": "舊vi", "en": "old en"})
+    vi = st.add_line(sid, 1.0, "S2", "vi", "xin chào", {"zh": "舊zh", "en": "old en"})
+    if summary:
+        _, rev = st.lines_with_rev(sid)
+        st.set_summary(sid, json.dumps({"zh": {"summary": "會議摘要 [1-2]"}}, ensure_ascii=False),
+                       "ok", rev, "2026-01-01T10:00:00")
+    prompts: list[str] = []
+
+    def chat(prompt: str) -> str:
+        prompts.append(prompt)
+        return reply(st, vi, prompt)
+
+    paged_translate.translate_stage(st, sid, ["zh", "vi", "en"], chat)
+    return st, {r["id"]: r for r in st.lines(sid)}, zh, vi, prompts
+
+
+def test_paged_translation_rewrites_only_vietnamese_lines(tmp: Path) -> None:
+    reply = '{"1": {"vi": "mới", "en": "new"}, "2": {"zh": "你好新", "en": "hi new"}}'
+    st, rows, zh, vi, prompts = _paged_run(tmp, "paged_vi", lambda *_: reply)
+    try:
+        assert len(prompts) == 1 and "會議摘要" in prompts[0] and "[1-2]" not in prompts[0], prompts
+        assert rows[vi]["translations"] == {"zh": "你好新", "en": "hi new"}, rows[vi]
+        assert rows[zh]["translations"] == {"vi": "舊vi", "en": "old en"}, rows[zh]
+        assert not rows[vi]["refined"]
+    finally:
+        st.close()
+
+
+def test_paged_translation_keeps_vietnamese_lines_when_every_reply_is_garbage(tmp: Path) -> None:
+    st, rows, _, vi, prompts = _paged_run(tmp, "paged_garbage", lambda *_: "sorry, no JSON")
+    try:
+        assert len(prompts) == 3, prompts
+        assert rows[vi]["translations"] == {"zh": "舊zh", "en": "old en"}, rows[vi]
+    finally:
+        st.close()
+
+
+def test_paged_translation_skips_a_line_edited_while_the_model_was_thinking(tmp: Path) -> None:
+    def reply(st, vi, _prompt):
+        st.replace_line(vi, "xin chào các bạn", "vi", {"zh": "人工", "en": "human"}, "ok", refined=True)
+        return '{"2": {"zh": "模型", "en": "model"}}'
+
+    st, rows, _, vi, _ = _paged_run(tmp, "paged_edit", reply)
+    try:
+        assert rows[vi]["source"] == "xin chào các bạn"
+        assert rows[vi]["translations"] == {"zh": "人工", "en": "human"}, rows[vi]
+    finally:
+        st.close()
+
+
+def test_paged_translation_without_a_summary_never_calls_the_model(tmp: Path) -> None:
+    st, rows, _, vi, prompts = _paged_run(tmp, "paged_nosum", lambda *_: "{}", summary=False)
+    try:
+        assert prompts == []
+        assert rows[vi]["translations"] == {"zh": "舊zh", "en": "old en"}
+    finally:
+        st.close()
+
+
+def test_parse_page_accepts_the_trailing_comma_aya_sends(tmp: Path) -> None:
+    from . import translate
+
+    page = [{"speaker": "S2", "lang": "vi", "source": "xin chào"}]
+    raw = '{"1": {"zh": "甲", "en": "a"},\n}'
+    assert translate.parse_page(raw, page, ["zh", "vi", "en"]) == {1: {"zh": "甲", "en": "a"}}

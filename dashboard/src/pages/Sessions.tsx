@@ -691,6 +691,7 @@ export function Sessions() {
     segment: t('sessions.stageSegment'),
     refine: t('sessions.stageRefine'),
     summarize: t('sessions.stageSummarize'),
+    translate: t('sessions.stageTranslate'),
   };
   // segment/refine walk the transcript in order, so `done` is a watermark: rows past it have not
   // been touched yet. Ids rather than indexes because the visible list may be search-filtered.
