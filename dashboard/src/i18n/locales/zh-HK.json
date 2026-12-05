@@ -94,6 +94,7 @@
     "stageSegment": "整併斷句與補標點",
     "stageRefine": "精修",
     "stageSummarize": "產生摘要",
+    "stageTranslate": "重譯越南語句子",
     "refineProgress": "{{done}} / {{total}} 行 · {{pct}}%",
     "linePending": "處理中",
     "lowConfidence": "辨識信心低，建議校對",
