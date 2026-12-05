@@ -1070,3 +1070,55 @@ def test_markdown_export_lists_speakers_in_numeric_order(tmp: Path) -> None:
         assert listed == ["- **S1**（未命名）", "- **S2**（未命名）", "- **S10**（未命名）"], listed
     finally:
         st.close()
+
+
+def test_lines_segment_or_refine_rewrote_are_translated_again(tmp: Path) -> None:
+    """Segment and refine rewrite sources after translation; their lines must not keep the old
+    translation. Untouched lines are not re-sent, and a line edited by hand meanwhile is skipped."""
+    import json
+    import threading
+
+    from . import llm, postmeeting, retranslate, translate
+
+    st = store_mod.Store(tmp / "retranslate.db")
+    saved = postmeeting.chat_for
+    try:
+        sid = st.start_session("2026-01-01T09:00:00", "r.wav")
+        st.add_line(sid, 0.0, "S1", "zh", "第一句", {"en": "old A"}, end_time=2.0)
+        st.add_line(sid, 30.0, "S2", "zh", "第二句。", {"en": "old B"}, end_time=32.0)
+        a, b = (r["id"] for r in st.lines(sid))
+        prompts: list[str] = []
+
+        def tchat(prompt: str) -> str:
+            prompts.append(prompt)
+            return json.dumps({"translations": {"en": f"new {len(prompts)}"}})
+
+        def schat(prompt: str) -> str:
+            return "1: 第一句。" if "待補標點" in prompt else ""
+
+        postmeeting.chat_for = lambda *_a, model="", **_k: tchat if model == "t" else schat
+        cfg = llm.LlmConfig(provider="ollama", translate_model="t", summary_model="s")
+        postmeeting.followup(st, ["zh", "en"], cfg, "", sid)(threading.Event(), lambda _s: None)
+
+        rows = {r["id"]: r for r in st.lines(sid)}
+        assert rows[a]["source"] == "第一句。", rows[a]
+        assert rows[a]["translations"] == {"en": "new 1"}, rows[a]
+        assert rows[b]["translations"] == {"en": "old B"}, rows[b]
+        assert len(prompts) == 1 and "第一句。" in prompts[0], prompts
+        assert not rows[a]["refined"] and rows[a]["status"] == "ok", rows[a]
+
+        # A human edit landing while the translation is in flight wins; its text is not overwritten.
+        before = retranslate.snapshot(st, sid)
+        st.update_line(b, "第二句改。", {})
+
+        def editing(prompt: str) -> str:
+            st.replace_line(b, "人工改的。", "zh", {"en": "human"}, "ok", refined=True)
+            return json.dumps({"translations": {"en": "stale"}})
+
+        assert retranslate.changed_lines(st, sid, ["zh", "en"], before,
+                                         translate.Translator(editing)) == 0
+        row = st.line(b)
+        assert row["source"] == "人工改的。" and st.lines(sid)[1]["translations"] == {"en": "human"}
+    finally:
+        postmeeting.chat_for = saved
+        st.close()

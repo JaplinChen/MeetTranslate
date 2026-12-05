@@ -25,7 +25,7 @@ import threading
 import time
 from typing import Callable
 
-from . import config, diarize, jobs, llm, refine, segment, summarize
+from . import config, diarize, jobs, llm, refine, retranslate, segment, summarize, translate
 from .store import Store
 
 log = logging.getLogger("polyminutes.postmeeting")
@@ -292,6 +292,7 @@ def followup(store: Store, languages: list[str], llm_cfg: llm.LlmConfig, api_key
         # Refine corrects the transcript's own words, a Traditional-Chinese comprehension job closer to
         # the summary than to translation, so it rides the summary model rather than the translator's.
         chat = chat_for(llm_cfg, api_key, max_tokens=4000, model=llm_cfg.summary_model)
+        before = retranslate.snapshot(store, session_id)
 
         set_stage("segment")
         if cancel.is_set():
@@ -309,6 +310,13 @@ def followup(store: Store, languages: list[str], llm_cfg: llm.LlmConfig, api_key
             _refine_stage(store, session_id, _cancellable(chat, cancel))
         else:
             log.warning("no LLM configured — transcript stays unrefined")
+
+        # Segment and refine rewrite sources without translating; built as main._make_translator does.
+        tchat = chat_for(llm_cfg, api_key, max_tokens=1500, model=llm_cfg.translate_model,
+                         timeout=translate.LIVE_TIMEOUT)
+        if tchat is not None:
+            retranslate.changed_lines(store, session_id, languages, before,
+                                      translate.Translator(_cancellable(tchat, cancel)))
 
         set_stage("summarize")
         if cancel.is_set():
